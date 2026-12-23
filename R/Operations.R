@@ -74,7 +74,7 @@ batchApply <- function(tbl, fun, ..., batchSize = 100000, progressBar = FALSE, s
   output <- list()
   if (progressBar) {
     pb <- txtProgressBar(style = 3)
-    totalRows <- tbl %>% count() %>% pull()
+    totalRows <- DBI::dbGetQuery(connection, sprintf("SELECT COUNT(*) AS n FROM (%s) temp", sql))$n
     completedRows <- 0
   }
   result <- DBI::dbSendQuery(connection, sql)
@@ -82,7 +82,7 @@ batchApply <- function(tbl, fun, ..., batchSize = 100000, progressBar = FALSE, s
     while (!DBI::dbHasCompleted(result)) {
       batch <- DBI::dbFetch(result, n = batchSize)
       output[[length(output) + 1]] <- do.call(fun, append(list(batch), list(...)))
-      if (progressBar) {
+      if (progressBar && totalRows > 0) {
         completedRows <- completedRows + nrow(batch)
         setTxtProgressBar(pb, completedRows/totalRows)
       }
@@ -141,37 +141,56 @@ batchApply <- function(tbl, fun, ..., batchSize = 100000, progressBar = FALSE, s
 #'
 #' @export
 groupApply <- function(tbl, groupVariable, fun, ..., batchSize = 100000, progressBar = FALSE, safe = FALSE) {
+  if (!inherits(tbl, "tbl_dbi"))
+    abort("First argument must be an Andromeda (or DBI) table")
+  if (!is.function(fun))
+    abort("Third argument must be a function")
   if (!groupVariable %in% colnames(tbl))
     abort(sprintf("'%s' is not a variable in the table", groupVariable))
-  
+
+  tbl <- tbl %>%
+    arrange(.data[[groupVariable]])
+
   env <- new.env()
   assign("output", list(), envir = env)
-  wrapper <- function(data, userFun, groupVariable, env, ...) {
-    groups <- split(data, data[groupVariable])
-    if (!is.null(env$groupValue) && groups[[1]][1, groupVariable] == env$groupValue) {
-      groups[[1]] <- bind_rows(groups[[1]], env$groupData)
+  appendGroupResult <- function(.groupValue, .groupData, ...) {
+    res <- list(fun(.groupData, ...))
+    names(res) <- as.character(.groupValue)
+    env$output <- append(env$output, res)
+  }
+  wrapper <- function(.batch, ...) {
+    if (nrow(.batch) == 0) {
+      return(NULL)
+    }
+    groupValues <- unique(.batch[[groupVariable]])
+    groups <- split(.batch, match(.batch[[groupVariable]], groupValues))
+    names(groups) <- as.character(groupValues)
+    if (!is.null(env$groupData)) {
+      sameGroup <- isTRUE(groupValues[1] == env$groupValue) ||
+        identical(groupValues[1], env$groupValue)
+      if (sameGroup) {
+        groups[[1]] <- bind_rows(env$groupData, groups[[1]])
+      } else {
+        appendGroupResult(env$groupValue, env$groupData, ...)
+      }
     }
     if (length(groups) > 1) {
-      results <- lapply(groups[1:(length(groups) - 1)], userFun, ...)
+      results <- lapply(groups[1:(length(groups) - 1)], fun, ...)
       env$output <- append(env$output, results)
     }
     env$groupData <- groups[[length(groups)]]
-    env$groupValue <- groups[[length(groups)]][1, groupVariable]
+    env$groupValue <- groupValues[length(groupValues)]
   }
   batchApply(tbl = tbl,
              fun = wrapper,
-             userFun = fun,
-             env = env,
-             groupVariable = groupVariable,
              ...,
              batchSize = batchSize,
              progressBar = progressBar,
              safe = safe)
-  output <- env$output
   if (!is.null(env$groupData)) {
-    output[[length(output) + 1]] <- fun(env$groupData, ...)
-    names(output)[length(output)] <- as.character(env$groupValue)
+    appendGroupResult(env$groupValue, env$groupData, ...)
   }
+  output <- env$output
   rm(env)
   invisible(output)
 }
